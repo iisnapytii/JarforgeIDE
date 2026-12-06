@@ -3,6 +3,7 @@ package com.jarforge.ide.feature.editor
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -16,11 +17,15 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -129,6 +134,7 @@ private fun EditorArea(
  * imePadding() is applied once, here, to both, so the toolbar always sits directly above the
  * keyboard. The toolbar is shown only while the text field has focus.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EditorWorkspace(
     editorText: EditorTextState,
@@ -139,17 +145,109 @@ private fun EditorWorkspace(
     val focused by interactionSource.collectIsFocusedAsState()
     val view = LocalView.current
 
-    // Reading the text subscribes this composable to every edit, so the Undo/Redo state is
-    // re-read after each change even if the history flags were not observable on their own.
-    @Suppress("UNUSED_VARIABLE")
-    val observedText = editorText.fieldState.text
+    // Reading the text subscribes this composable to every edit, including Undo/Redo.
+    val documentText = editorText.fieldState.text.toString()
+
+    var searchOpen by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    val matches = remember(documentText, query, searchOpen) {
+        if (searchOpen) EditorSearch.findAll(documentText, query) else emptyList()
+    }
+    var activeIndex by remember { mutableStateOf(-1) }
+    var selectionBeforeSearch by remember { mutableStateOf<TextRange?>(null) }
+    var lastSearchSelection by remember { mutableStateOf<TextRange?>(null) }
+    var userChangedSelection by remember { mutableStateOf(false) }
+
+    fun noteSelectionChange() {
+        val previous = lastSearchSelection
+        if (previous != null && editorText.fieldState.selection != previous) {
+            userChangedSelection = true
+        }
+        lastSearchSelection = editorText.fieldState.selection
+    }
+
+    fun selectMatch(index: Int) {
+        noteSelectionChange()
+        val match = matches.getOrNull(index) ?: return
+        val selection = TextRange(match.start, match.end)
+        lastSearchSelection = selection
+        activeIndex = index
+        editorText.fieldState.edit { this.selection = selection }
+    }
+
+    fun closeSearch() {
+        val original = selectionBeforeSearch
+        val current = editorText.fieldState.selection
+        // Restore only while the selection is still the one owned by the search UI.
+        // A different selection means the user moved the cursor/selection manually.
+        if (original != null && !userChangedSelection &&
+            (lastSearchSelection == null || current == lastSearchSelection)
+        ) {
+            editorText.fieldState.edit { selection = original }
+        }
+        searchOpen = false
+        query = ""
+        activeIndex = -1
+        selectionBeforeSearch = null
+        lastSearchSelection = null
+        userChangedSelection = false
+    }
+
+    LaunchedEffect(searchOpen, query) {
+        if (!searchOpen) return@LaunchedEffect
+        if (query.isEmpty()) {
+            noteSelectionChange()
+            activeIndex = -1
+            return@LaunchedEffect
+        }
+
+        val found = EditorSearch.findAll(editorText.currentText(), query)
+        if (found.isEmpty()) {
+            noteSelectionChange()
+            activeIndex = -1
+        } else {
+            val nextActive = EditorSearch.indexAtOrAfter(
+                found,
+                editorText.fieldState.selection.end
+            )
+            selectMatch(nextActive)
+        }
+    }
+
+    // Text edits refresh the derived ranges immediately, without stealing the user's
+    // cursor by selecting a match again on every keystroke.
+    LaunchedEffect(searchOpen, documentText) {
+        if (searchOpen && matches.isEmpty()) {
+            activeIndex = -1
+        } else if (searchOpen && activeIndex >= matches.size) {
+            activeIndex = 0
+        }
+    }
 
     Column(modifier = modifier.imePadding()) {
+        if (searchOpen) {
+            EditorSearchBar(
+                query = query,
+                currentIndex = activeIndex,
+                matchCount = matches.size,
+                onQueryChange = { query = it },
+                onPrevious = {
+                    selectMatch(EditorSearch.previousIndex(activeIndex, matches.size))
+                },
+                onNext = {
+                    selectMatch(EditorSearch.nextIndex(activeIndex, matches.size))
+                },
+                onClose = ::closeSearch
+            )
+        }
+
         CodeEditorView(
             textState = editorText.fieldState,
             interactionSource = interactionSource,
             modifier = Modifier.weight(1f),
-            language = language
+            language = language,
+            searchMatches = matches,
+            activeSearchMatch = matches.getOrNull(activeIndex)
         )
         if (focused) {
             EditorToolbar(
@@ -157,6 +255,14 @@ private fun EditorWorkspace(
                 canRedo = editorText.canRedo,
                 onUndo = editorText::undo,
                 onRedo = editorText::redo,
+                onFind = {
+                    if (!searchOpen) {
+                        selectionBeforeSearch = editorText.fieldState.selection
+                        lastSearchSelection = editorText.fieldState.selection
+                        userChangedSelection = false
+                        searchOpen = true
+                    }
+                },
                 onKey = { key -> handleToolbarKey(key, editorText, view) }
             )
         }

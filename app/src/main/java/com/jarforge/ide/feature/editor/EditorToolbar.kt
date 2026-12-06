@@ -112,6 +112,7 @@ fun EditorToolbar(
     canRedo: Boolean,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
+    onFind: () -> Unit,
     onKey: (EditorKey) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -140,6 +141,11 @@ fun EditorToolbar(
                 onClick = onRedo
             )
             ToolbarDivider()
+            ToolbarTextKey(
+                label = "Find",
+                description = "Find in file",
+                onClick = onFind
+            )
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -159,6 +165,30 @@ fun EditorToolbar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ToolbarTextKey(
+    label: String,
+    description: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .height(ToolbarHeight)
+            .widthIn(min = 44.dp)
+            .focusProperties { canFocus = false }
+            .clickable(onClickLabel = description, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = JarforgeColors.TextPrimary
+        )
     }
 }
 
