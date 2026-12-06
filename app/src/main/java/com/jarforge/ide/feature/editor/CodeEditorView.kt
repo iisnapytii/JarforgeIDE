@@ -3,19 +3,23 @@ package com.jarforge.ide.feature.editor
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.TextFieldBuffer
+import androidx.compose.foundation.text.input.then
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,9 +30,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextRange
@@ -59,14 +65,28 @@ private val TextEndPadding = 12.dp
  *   recomposing the editor.
  * - Soft-wrapped lines get one number, at their first visual line.
  *
- * This is the single place the editor surface lives; later stages (undo toolbar, syntax
- * highlighting) extend it without touching the screen or the ViewModel.
+ * The keyboard inset is NOT handled here: the parent applies imePadding() to this view and
+ * the symbol toolbar together. [interactionSource] lets the parent observe the field's focus.
+ *
+ * Pressing Enter continues the indentation ([AutoIndentTransformation]); everything else the
+ * user types or pastes is left as it is.
+ *
+ * The selected [language] chooses a visual-only syntax transformation. This is
+ * visual only: the text in [textState] is never changed, and only colors are applied, so
+ * wrapping, line numbers and the cursor are not affected.
+ *
+ * This is the single place the editor surface lives; later stages
+ * extend it without touching the screen or the ViewModel.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CodeEditorView(
     textState: TextFieldState,
-    modifier: Modifier = Modifier
+    interactionSource: MutableInteractionSource,
+    modifier: Modifier = Modifier,
+    language: EditorLanguage = EditorLanguage.PLAIN,
+    searchMatches: List<EditorSearchMatch> = emptyList(),
+    activeSearchMatch: EditorSearchMatch? = null
 ) {
     val scrollState = rememberScrollState()
     val density = LocalDensity.current
@@ -94,6 +114,26 @@ fun CodeEditorView(
     var layoutProvider by remember { mutableStateOf<(() -> TextLayoutResult?)?>(null) }
     val indexCache = remember { LineIndexCache() }
 
+    // Explicitly reveal the active result even while the search field (rather than the
+    // editor field) owns keyboard focus.
+    LaunchedEffect(activeSearchMatch, layoutProvider) {
+        val match = activeSearchMatch ?: return@LaunchedEffect
+        val layout = layoutProvider?.invoke() ?: return@LaunchedEffect
+        val viewport = scrollState.viewportSize.toFloat()
+        if (viewport <= 0f) return@LaunchedEffect
+
+        val visualLine = layout.getLineForOffset(match.start)
+        val top = layout.getLineTop(visualLine)
+        val bottom = layout.getLineBottom(visualLine)
+        val current = scrollState.value.toFloat()
+        val target = when {
+            top < current -> top
+            bottom > current + viewport -> bottom - viewport
+            else -> return@LaunchedEffect
+        }
+        scrollState.animateScrollTo(target.toInt().coerceIn(0, scrollState.maxValue))
+    }
+
     // Width of the gutter follows the number of logical lines (not wrapped lines, so a
     // narrower text area can never feed back into the gutter width).
     val gutterDigits by remember {
@@ -112,7 +152,6 @@ fun CodeEditorView(
         modifier = modifier
             .fillMaxSize()
             .background(JarforgeColors.EditorBackground)
-            .imePadding()
             .padding(vertical = EditorVerticalPadding)
             .clipToBounds()
             .drawBehind {
@@ -166,6 +205,21 @@ fun CodeEditorView(
                 textStyle = codeStyle,
                 cursorBrush = SolidColor(JarforgeColors.Blue),
                 scrollState = scrollState,
+                interactionSource = interactionSource,
+                inputTransformation = AutoIndentTransformation.then(Utf8FileSizeTransformation),
+                outputTransformation = editorOutputTransformation(
+                    syntax = when (language) {
+                        EditorLanguage.JAVA -> JavaHighlightTransformation
+                        EditorLanguage.TOML -> TomlHighlightTransformation
+                        EditorLanguage.MARKDOWN -> MarkdownHighlightTransformation
+                        EditorLanguage.JSON -> JsonHighlightTransformation
+                        EditorLanguage.GRADLE -> GradleScriptHighlightTransformation
+                        EditorLanguage.GRADLE_PROPERTIES -> GradlePropertiesHighlightTransformation
+                        EditorLanguage.PLAIN -> null
+                    },
+                    matches = searchMatches,
+                    activeMatch = activeSearchMatch
+                ),
                 onTextLayout = { getResult ->
                     if (layoutProvider !== getResult) {
                         layoutProvider = getResult
@@ -173,6 +227,46 @@ fun CodeEditorView(
                 },
                 modifier = Modifier.fillMaxSize()
             )
+        }
+    }
+}
+
+private val SearchMatchStyle = SpanStyle(
+    background = Color(0x663B82F6)
+)
+private val ActiveSearchMatchStyle = SpanStyle(
+    background = Color(0xFFFFC857)
+)
+
+/**
+ * Keeps syntax highlighting intact and layers file-search backgrounds over its output.
+ * The ranges are checked against the current buffer so a concurrent edit cannot submit
+ * an invalid range to Compose while the search results are being refreshed.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+private fun editorOutputTransformation(
+    syntax: OutputTransformation?,
+    matches: List<EditorSearchMatch>,
+    activeMatch: EditorSearchMatch?
+): OutputTransformation? {
+    if (matches.isEmpty()) return syntax
+    return object : OutputTransformation {
+        override fun TextFieldBuffer.transformOutput() {
+            if (syntax != null) {
+                with(syntax) { transformOutput() }
+            }
+            matches.forEach { match ->
+                if (match.start >= 0 && match.end <= length && match.start < match.end) {
+                    addStyle(SearchMatchStyle, match.start, match.end)
+                }
+            }
+            if (activeMatch != null &&
+                activeMatch.start >= 0 &&
+                activeMatch.end <= length &&
+                activeMatch.start < activeMatch.end
+            ) {
+                addStyle(ActiveSearchMatchStyle, activeMatch.start, activeMatch.end)
+            }
         }
     }
 }
